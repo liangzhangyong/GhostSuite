@@ -95,64 +95,36 @@ def _compute_linear_dot_product(layer: nn.Linear, A: torch.Tensor, B: torch.Tens
     if train_batch_size <= 0:
         raise ValueError("No training samples to compute dot product, check batch sizes.")
 
+    A_train, A_val = torch.split(A, [train_batch_size, val_batch_size], dim=0)
+    B_train, B_val = torch.split(B, [train_batch_size, val_batch_size], dim=0)
+
     _should_use_ghost_computation(layer, A, B)
 
     # --- Weight dot product ---
     if layer.use_ghost_computation:
-
-        # mm_start_time = time.time()
 
         val_bs = val_batch_size
         B_total, T, d = A.shape
         p             = B.shape[-1]
         train_bs      = B_total - val_bs
 
-        # ------------------------------------------------------------------
-        # 1.  Flatten (batch, token) → 'token index' so that each example‑
-        #     token pair becomes one row.  This lets us use a single GEMM.
-        # ------------------------------------------------------------------
-        A_train = A[:train_bs].reshape(-1, d).contiguous()  # [(train_bs·T), d]
-        A_val   = A[train_bs:].reshape(-1, d).contiguous()  # [(val_bs  ·T), d]
-        B_train = B[:train_bs].reshape(-1, p).contiguous()  # [(train_bs·T), p]
-        B_val   = B[train_bs:].reshape(-1, p).contiguous()  # [(val_bs  ·T), p]
+        # Flatten (batch, token) -> flat token index for a single GEMM.
+        A_tr_flat = A_train.reshape(-1, d).contiguous()
+        A_vl_flat = A_val.reshape(-1, d).contiguous()
+        B_tr_flat = B_train.reshape(-1, p).contiguous()
+        B_vl_flat = B_val.reshape(-1, p).contiguous()
 
-        # Optionally cast once (assumes you run AMP/bfloat16 in the forward)
-        A_train = A_train.to(torch.bfloat16)
-        A_val   = A_val  .to(torch.bfloat16)
-        B_train = B_train.to(torch.bfloat16)
-        B_val   = B_val  .to(torch.bfloat16)
+        A_tr_flat = A_tr_flat.to(torch.bfloat16)
+        A_vl_flat = A_vl_flat.to(torch.bfloat16)
+        B_tr_flat = B_tr_flat.to(torch.bfloat16)
+        B_vl_flat = B_vl_flat.to(torch.bfloat16)
 
-        # ------------------------------------------------------------------
-        # 2.  Two GEMMs →  (train_tokens × val_tokens)  matrices
-        # ------------------------------------------------------------------
-        #    Shapes:
-        #       A_train : (N_tr_tok, d)  @  A_val.T : (d, N_val_tok)  → (N_tr_tok, N_val_tok)
-        #       B_train : (N_tr_tok, p)  @  B_val.T : (p, N_val_tok)  → (N_tr_tok, N_val_tok)
-        a_dot = torch.matmul(A_train, A_val.T)        # 𝐀   (bf16)
-        b_dot = torch.matmul(B_train, B_val.T)        # 𝐁   (bf16)
+        a_dot = torch.matmul(A_tr_flat, A_vl_flat.T)
+        b_dot = torch.matmul(B_tr_flat, B_vl_flat.T)
 
-        # ------------------------------------------------------------------
-        # 3.  Hadamard product + reduction over *all* validation tokens
-        # ------------------------------------------------------------------
-        #    (N_tr_tok, N_val_tok)  →  (N_tr_tok,)  (float32 accumulator)
         token_contrib = (a_dot * b_dot).sum(dim=1, dtype=torch.float32)
 
-        # ------------------------------------------------------------------
-        # 4.  Fold back token dimension → one scalar per training example
-        # ------------------------------------------------------------------
         layer.weight.grad_dot_prod = token_contrib.reshape(train_bs, T).sum(dim=1)
-
-
-        # A_train, A_val = A[:-val_batch_size].contiguous(), A[-val_batch_size:].contiguous()
-        # B_train, B_val = B[:-val_batch_size].contiguous(), B[-val_batch_size:].contiguous()
-        # A_val_sum = torch.sum(A_val, dim=0)
-        # B_val_sum = torch.sum(B_val, dim=0)
-        # AA = torch.matmul(A_val_sum.unsqueeze(0), A_train.transpose(-1, -2))
-        # BB = torch.matmul(B_val_sum.unsqueeze(0), B_train.transpose(-1, -2))
-        # layer.weight.grad_dot_prod = torch.sum(AA * BB, dim=[1, 2])
-
-        # torch.cuda.synchronize()  # Ensure all operations are complete
-        # print(f"Debug: Prepare Dotprod time for lm_head: {(time.time() - mm_start_time)*1000:.4f}ms")
 
     else:
         grad_train = torch.einsum('b...d,b...p->bpd', A_train, B_train)
@@ -166,11 +138,6 @@ def _compute_linear_dot_product(layer: nn.Linear, A: torch.Tensor, B: torch.Tens
         sum_dims_train = list(range(1, B_train.dim() - 1))
         grad_bias_train = B_train.sum(dim=sum_dims_train) if B_train.dim() > 2 else B_train
         layer.bias.grad_dot_prod = torch.einsum('p,bp->b', grad_bias_val, grad_bias_train)
-
-    # torch.cuda.synchronize()  # Ensure all operations are complete
-    # end_time = time.time()
-    # print(f"Debug: Dot product computation time for lm_head: {(end_time - start_time) * 1000:.4f} ms")
-    # print(f"Debug: Check grad dot product value for Linear layer: {layer.weight.grad_dot_prod}")
 
 
 

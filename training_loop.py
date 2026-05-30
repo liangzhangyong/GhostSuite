@@ -162,8 +162,8 @@ class Trainer:
         # Gradient clipping and optimization step
         self.scaler.unscale_(self.optimizer)
         
-        # if self.config.grad_clip != 0.0:
-        #     torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.grad_clip)
+        if self.config.grad_clip != 0.0:
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.grad_clip)
         
         # This will call the custom engine's step() if it's enabled, which computes values
         # before calling the original optimizer step.
